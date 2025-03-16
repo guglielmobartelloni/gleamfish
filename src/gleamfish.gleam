@@ -1,15 +1,17 @@
 import board
-import gleam/int
+import gleam/result
+import glearray
+import move
 
 pub fn main() {
   let my_board = board.init()
-  echo my_board
+  board.print_game(my_board)
 
-  board.pretty_print(
-    0b0000000000000000000000000001000000000000000000000000000000000000,
-  )
-  |> int.bitwise_shift_left(8)
+  move.generate_knight_move(position: 63)
   |> board.pretty_print()
-  |> int.bitwise_shift_left(7)
+
+  move.generate_knight_moves()
+  |> glearray.get(63)
+  |> result.unwrap(0)
   |> board.pretty_print()
 }

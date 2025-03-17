@@ -1,17 +1,14 @@
 import board
-import gleam/result
-import glearray
-import move
+import typedefs
 
 pub fn main() {
   let my_board = board.init()
   board.print_game(my_board)
 
-  move.generate_knight_move(position: 63)
-  |> board.pretty_print()
+  let _move = typedefs.Move(from: 2, to: 17, side: typedefs.Black)
 
-  move.generate_knight_moves()
-  |> glearray.get(63)
-  |> result.unwrap(0)
-  |> board.pretty_print()
+  echo my_board
+    |> board.get_side_bitboard(typedefs.White)
+    |> board.pretty_print()
+    |> board.is_occupied(37)
 }

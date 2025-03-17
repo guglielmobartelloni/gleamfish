@@ -3,31 +3,10 @@ import gleam/io
 import gleam/list
 import gleam/result
 import gleam/string
-import glearray
-
-pub type Bitboard =
-  Int
-
-pub type Board {
-  Board(
-    pawn_w: Bitboard,
-    knight_w: Bitboard,
-    bishop_w: Bitboard,
-    rook_w: Bitboard,
-    queen_w: Bitboard,
-    king_w: Bitboard,
-    pawn_b: Bitboard,
-    knight_b: Bitboard,
-    bishop_b: Bitboard,
-    rook_b: Bitboard,
-    queen_b: Bitboard,
-    king_b: Bitboard,
-    turn: Int,
-  )
-}
+import typedefs.{type Bitboard, type Board, type Side}
 
 pub fn init() {
-  Board(
+  typedefs.Board(
     pawn_w: 0x000000000000FF00,
     knight_w: 0x0000000000000042,
     bishop_w: 0x0000000000000024,
@@ -42,6 +21,29 @@ pub fn init() {
     king_b: 0x1000000000000000,
     turn: 0,
   )
+}
+
+pub fn get_side_bitboard(board: Board, side: Side) -> Bitboard {
+  case side {
+    typedefs.Black ->
+      int.bitwise_or(board.pawn_b, board.knight_b)
+      |> int.bitwise_or(board.bishop_b)
+      |> int.bitwise_or(board.rook_b)
+      |> int.bitwise_or(board.queen_b)
+      |> int.bitwise_or(board.king_b)
+
+    typedefs.White ->
+      int.bitwise_or(board.pawn_w, board.knight_w)
+      |> int.bitwise_or(board.bishop_w)
+      |> int.bitwise_or(board.rook_w)
+      |> int.bitwise_or(board.queen_w)
+      |> int.bitwise_or(board.king_w)
+  }
+}
+
+pub fn is_occupied(bitboard: Bitboard, square: Int) -> Bool {
+  let square_bitboard: Bitboard = int.bitwise_shift_left(1, square)
+  int.bitwise_and(bitboard, square_bitboard) != 0
 }
 
 pub fn print_game(board: Board) -> Bitboard {

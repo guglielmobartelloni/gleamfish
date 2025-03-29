@@ -1,8 +1,10 @@
 import board
 import gleam/int
+import gleam/io
 import gleam/list
+import gleam/result
 import glearray
-import typedefs.{type Bitboard, type Board, type Move}
+import typedefs.{type Bitboard, type Board, type Move, type Side}
 
 const gh_file: Bitboard = 0xfcfcfcfcfcfcfcfc
 
@@ -12,9 +14,43 @@ const a_file: Bitboard = 0x7f7f7f7f7f7f7f7f
 
 const h_file: Bitboard = 0xfefefefefefefefe
 
-pub fn is_legal(board: Board, move: Move) -> Bool {
-  let side_bitboard = board.get_side_bitboard(board, move.side)
-  todo
+pub fn make_move(bitboard: Bitboard, move: Move) -> Bitboard {
+  let from_mask = shift_left_64(1, move.from) |> int.bitwise_not()
+  let to_mask = shift_left_64(1, move.to)
+
+  bitboard
+  |> int.bitwise_and(from_mask)
+  |> int.bitwise_or(to_mask)
+}
+
+pub fn is_legal(board: Board, move_in: Move) {
+  let piece_type = get_piece_type(board, move_in.from)
+  case piece_type {
+    1 ->
+      // check if the move is in the generate moves for the knight in this case
+      generate_knight_moves()
+      |> glearray.get(move_in.from)
+      |> result.unwrap(0)
+      |> board.pretty_print()
+      |> are_overlapping(shift_left_64(1, move_in.to))
+    _ -> todo
+  }
+}
+
+fn get_piece_type(board: Board, position: Bitboard) -> Int {
+  case
+    list.range(0, 11)
+    |> list.filter(fn(e) {
+      are_overlapping(
+        shift_left_64(1, position),
+        board.bitboards |> glearray.get(e) |> result.unwrap(0),
+      )
+    })
+    |> list.first()
+  {
+    Error(_) -> todo
+    Ok(value) -> value
+  }
 }
 
 /// Generates all possible moves for a knight
@@ -58,4 +94,8 @@ fn shift_right_64(bitboard: Bitboard, shift: Int) -> Bitboard {
 
 fn to_64_bit(bitboard: Bitboard) -> Bitboard {
   int.bitwise_and(bitboard, 0xFFFFFFFFFFFFFFFF)
+}
+
+fn are_overlapping(a: Bitboard, b: Bitboard) -> Bool {
+  int.bitwise_and(a, b) != 0
 }

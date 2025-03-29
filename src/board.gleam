@@ -3,41 +3,40 @@ import gleam/io
 import gleam/list
 import gleam/result
 import gleam/string
+import glearray
 import typedefs.{type Bitboard, type Board, type Side}
 
 pub fn init() {
   typedefs.Board(
-    pawn_w: 0x000000000000FF00,
-    knight_w: 0x0000000000000042,
-    bishop_w: 0x0000000000000024,
-    rook_w: 0x0000000000000081,
-    queen_w: 0x0000000000000008,
-    king_w: 0x0000000000000010,
-    pawn_b: 0x00FF000000000000,
-    knight_b: 0x4200000000000000,
-    bishop_b: 0x2400000000000000,
-    rook_b: 0x8100000000000000,
-    queen_b: 0x0800000000000000,
-    king_b: 0x1000000000000000,
-    turn: 0,
+    [
+      0x000000000000FF00, 0x0000000000000042, 0x0000000000000024,
+      0x0000000000000081, 0x0000000000000008, 0x0000000000000010,
+      0x00FF000000000000, 0x4200000000000000, 0x2400000000000000,
+      0x8100000000000000, 0x0800000000000000, 0x1000000000000000,
+      0xffff000000000000, 0xffff, 0xffff00000000ffff,
+    ]
+      |> glearray.from_list(),
+    typedefs.White,
   )
 }
 
 pub fn get_side_bitboard(board: Board, side: Side) -> Bitboard {
   case side {
     typedefs.Black ->
-      int.bitwise_or(board.pawn_b, board.knight_b)
-      |> int.bitwise_or(board.bishop_b)
-      |> int.bitwise_or(board.rook_b)
-      |> int.bitwise_or(board.queen_b)
-      |> int.bitwise_or(board.king_b)
+      list.range(typedefs.pawn_b, typedefs.king_b)
+      |> list.fold(0, fn(acc, i) {
+        glearray.get(board.bitboards, i)
+        |> result.unwrap(0)
+        |> int.bitwise_or(acc)
+      })
 
     typedefs.White ->
-      int.bitwise_or(board.pawn_w, board.knight_w)
-      |> int.bitwise_or(board.bishop_w)
-      |> int.bitwise_or(board.rook_w)
-      |> int.bitwise_or(board.queen_w)
-      |> int.bitwise_or(board.king_w)
+      list.range(typedefs.pawn_w, typedefs.king_w)
+      |> list.fold(0, fn(acc, i) {
+        glearray.get(board.bitboards, i)
+        |> result.unwrap(0)
+        |> int.bitwise_or(acc)
+      })
   }
 }
 
@@ -47,17 +46,12 @@ pub fn is_occupied(bitboard: Bitboard, square: Int) -> Bool {
 }
 
 pub fn print_game(board: Board) -> Bitboard {
-  int.bitwise_or(board.pawn_w, board.knight_w)
-  |> int.bitwise_or(board.bishop_w)
-  |> int.bitwise_or(board.rook_w)
-  |> int.bitwise_or(board.queen_w)
-  |> int.bitwise_or(board.king_w)
-  |> int.bitwise_or(board.pawn_b)
-  |> int.bitwise_or(board.knight_b)
-  |> int.bitwise_or(board.bishop_b)
-  |> int.bitwise_or(board.rook_b)
-  |> int.bitwise_or(board.queen_b)
-  |> int.bitwise_or(board.king_b)
+  list.range(typedefs.pawn_w, typedefs.king_b)
+  |> list.fold(0, fn(acc, i) {
+    glearray.get(board.bitboards, i)
+    |> result.unwrap(0)
+    |> int.bitwise_or(acc)
+  })
   |> pretty_print()
 }
 
@@ -80,10 +74,6 @@ pub fn pretty_print(bitboard: Bitboard) -> Bitboard {
   io.println("")
 
   bitboard
-}
-
-pub fn are_overlapping(a: Bitboard, b: Bitboard) -> Bool {
-  int.bitwise_and(a, b) != 0
 }
 
 fn maybe_add_h_padding(rank: List(Bitboard)) -> List(Bitboard) {

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+entrypoint=$root/build/erlang-shipment/entrypoint.sh
+
+if [ ! -x "$entrypoint" ]; then
+    echo "Build Gleamfish with 'gleam export erlang-shipment' from $root." >&2
+    exit 1
+fi
+
+if ! command -v erl >/dev/null 2>&1; then
+    runtime=$root/build/erlang-runtime/bin
+    if [ ! -x "$runtime/erl" ]; then
+        echo "Gleamfish needs Erlang/OTP on PATH or in $root/build/erlang-runtime." >&2
+        exit 1
+    fi
+    PATH=$runtime:$PATH
+    export PATH
+fi
+
+exec "$entrypoint" run "$@"

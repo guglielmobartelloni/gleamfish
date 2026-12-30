@@ -1,5 +1,6 @@
 import bitboard
 import board
+import gleam/list
 import gleeunit/should
 import square
 import typedefs
@@ -35,6 +36,21 @@ pub fn bitboard_boundaries_test() {
   |> should.equal(bitboard.empty())
   bitboard.shift_left(bitboard.singleton(sq(0)), 1_000_000_000)
   |> should.equal(bitboard.empty())
+}
+
+pub fn bitboard_iteration_preserves_all_64_squares_test() {
+  let expected = list.map(list.range(0, 63), sq)
+  let all = bitboard.complement(bitboard.empty())
+  bitboard.squares(all) |> should.equal(expected)
+  bitboard.fold_squares(all, [], fn(squares, at) { [at, ..squares] })
+  |> list.reverse
+  |> should.equal(expected)
+  list.each(expected, fn(at) {
+    let mask = bitboard.singleton(at)
+    bitboard.first(mask) |> should.equal(Ok(at))
+    bitboard.any_square(mask, fn(candidate) { candidate == at })
+    |> should.be_true()
+  })
 }
 
 pub fn init_occupancy_test() {

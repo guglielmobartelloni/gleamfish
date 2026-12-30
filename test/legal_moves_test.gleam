@@ -6,18 +6,6 @@ import move
 import square
 import typedefs
 
-fn perft(position: Board, depth: Int) -> Int {
-  case depth {
-    0 -> 1
-    1 -> list.length(move.legal_children(position))
-    _ ->
-      move.legal_children(position)
-      |> list.fold(0, fn(nodes, child) {
-        nodes + perft(child.position, depth - 1)
-      })
-  }
-}
-
 fn parse(text: String) -> Board {
   let assert Ok(position) = fen.parse(text)
   position
@@ -38,10 +26,10 @@ fn moves(position: Board) -> List(String) {
 
 pub fn start_position_perft_test() {
   let start = board.init()
-  perft(start, 1) |> should.equal(20)
-  perft(start, 2) |> should.equal(400)
-  perft(start, 3) |> should.equal(8902)
-  perft(start, 4) |> should.equal(197_281)
+  move.perft(start, 1) |> should.equal(20)
+  move.perft(start, 2) |> should.equal(400)
+  move.perft(start, 3) |> should.equal(8902)
+  move.perft(start, 4) |> should.equal(197_281)
 }
 
 pub fn kiwipete_perft_test() {
@@ -49,9 +37,22 @@ pub fn kiwipete_perft_test() {
     parse(
       "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
     )
-  perft(position, 1) |> should.equal(48)
-  perft(position, 2) |> should.equal(2039)
-  perft(position, 3) |> should.equal(97_862)
+  move.perft(position, 1) |> should.equal(48)
+  move.perft(position, 2) |> should.equal(2039)
+  move.perft(position, 3) |> should.equal(97_862)
+}
+
+pub fn pinned_rook_can_only_move_along_the_pin_test() {
+  let position = parse("k3r3/8/8/8/8/8/4R3/4K3 w - - 0 1")
+  let available = moves(position)
+  list.contains(available, "e2f2") |> should.be_false()
+  list.contains(available, "e2e8") |> should.be_true()
+}
+
+pub fn legal_move_probe_detects_stalemate_test() {
+  let position = parse("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
+  move.has_legal_move(position) |> should.be_false()
+  move.in_check(position, board.turn(position)) |> should.be_false()
 }
 
 pub fn en_passant_and_discovered_check_test() {
@@ -67,6 +68,20 @@ pub fn en_passant_and_discovered_check_test() {
   |> moves
   |> list.contains("e5d6")
   |> should.be_false()
+}
+
+pub fn bulk_pawn_counts_keep_shared_capture_destinations_test() {
+  [
+    #("4k3/8/8/3n4/2P1P3/8/8/4K3 w - - 0 1", "c4d5", "e4d5"),
+    #("4k3/8/8/8/2pPp3/8/8/4K3 b - d3 0 1", "c4d3", "e4d3"),
+  ]
+  |> list.each(fn(fixture) {
+    let position = parse(fixture.0)
+    let available = moves(position)
+    list.contains(available, fixture.1) |> should.be_true()
+    list.contains(available, fixture.2) |> should.be_true()
+    move.perft(position, 1) |> should.equal(list.length(available))
+  })
 }
 
 pub fn castling_and_rook_rights_test() {
@@ -94,6 +109,7 @@ pub fn castling_and_rook_rights_test() {
 pub fn all_underpromotions_are_available_test() {
   let position = parse("7k/P7/8/8/8/8/8/7K w - - 0 1")
   let available = moves(position)
+  move.perft(position, 1) |> should.equal(list.length(available))
   list.each(["a7a8q", "a7a8r", "a7a8b", "a7a8n"], fn(uci) {
     list.contains(available, uci) |> should.be_true()
   })

@@ -1,12 +1,13 @@
 import bitboard
 import board.{type Board, type PositionKey}
+import evaluation
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import move.{type Child}
+import move.{type Child, type LegalMove}
 import square
-import typedefs.{type Move, type PieceKind, type Side}
+import typedefs.{type Move}
 
 pub type Limits {
   Limits(depth: Int, nodes: Option(Int), milliseconds: Option(Int))
@@ -16,9 +17,46 @@ pub type Report {
   Report(best: Move, score: Int, depth: Int, nodes: Int, milliseconds: Int)
 }
 
-type Budget {
-  Budget(nodes: Option(Int), deadline: Option(Int))
+type SearchCache
+
+type ScoreKey {
+  ScoreKey(position: PositionKey, depth: Int, ply: Int, halfmove: Int)
 }
+
+type Bound {
+  Exact
+  AtLeast
+  AtMost
+}
+
+type CachedScore {
+  CachedScore(score: Int, bound: Bound)
+}
+
+type Budget {
+  Budget(nodes: Option(Int), deadline: Option(Int), cache: SearchCache)
+}
+
+@external(erlang, "gleamfish_search_ffi", "with_cache")
+fn with_cache(search: fn(SearchCache) -> a) -> a
+
+@external(erlang, "gleamfish_search_ffi", "lookup_hint")
+fn lookup_hint(cache: SearchCache, position: PositionKey) -> Option(Move)
+
+@external(erlang, "gleamfish_search_ffi", "remember_hint")
+fn remember_hint(cache: SearchCache, position: PositionKey, move: Move) -> Nil
+
+@external(erlang, "gleamfish_search_ffi", "lookup_killer")
+fn lookup_killer(cache: SearchCache, ply: Int) -> Option(Move)
+
+@external(erlang, "gleamfish_search_ffi", "remember_killer")
+fn remember_killer(cache: SearchCache, ply: Int, move: Move) -> Nil
+
+@external(erlang, "gleamfish_search_ffi", "lookup_score")
+fn lookup_score(cache: SearchCache, key: ScoreKey) -> Option(CachedScore)
+
+@external(erlang, "gleamfish_search_ffi", "remember_score")
+fn remember_score(cache: SearchCache, key: ScoreKey, score: CachedScore) -> Nil
 
 const mate = 30_000
 
@@ -40,14 +78,17 @@ pub fn run(
   case roots {
     [] -> None
     [first, ..] -> {
+      use cache <- with_cache()
       let start = monotonic_ms()
       let budget =
         Budget(
           limits.nodes,
           option.map(limits.milliseconds, fn(ms) { start + ms }),
+          cache,
         )
       Some(iterate(
         position,
+        evaluation.evaluate(position),
         roots,
         history,
         limits.depth,
@@ -64,6 +105,7 @@ pub fn run(
 
 fn iterate(
   position: Board,
+  position_score: Int,
   roots: List(Child),
   history: List(PositionKey),
   maximum: Int,
@@ -77,9 +119,20 @@ fn iterate(
   case depth > maximum {
     True -> best
     False -> {
-      let ordered = order_moves(position, roots, Some(best))
+      let ordered =
+        order_moves(position, roots, fn(child) { child.move }, Some(best), None)
       case
-        search_root(ordered, depth, history, budget, 0 - infinity, best, nodes)
+        search_root(
+          position,
+          position_score,
+          ordered,
+          depth,
+          history,
+          budget,
+          0 - infinity,
+          best,
+          nodes,
+        )
       {
         Error(_) -> best
         Ok(#(choice, score, nodes)) -> {
@@ -95,6 +148,7 @@ fn iterate(
             False ->
               iterate(
                 position,
+                position_score,
                 roots,
                 history,
                 maximum,
@@ -113,6 +167,8 @@ fn iterate(
 }
 
 fn search_root(
+  position: Board,
+  position_score: Int,
   roots: List(Child),
   depth: Int,
   history: List(PositionKey),
@@ -124,21 +180,45 @@ fn search_root(
   case roots {
     [] -> Ok(#(best, alpha, nodes))
     [child, ..rest] -> {
-      use #(score, nodes) <- result.try(negamax(
+      let assert Ok(kind) =
+        board.piece_kind_at(position, board.turn(position), child.move.from)
+      use #(score, nodes) <- result.try(score_child(
         child.position,
+        evaluation.after_move(position, position_score, child.move, kind),
         depth - 1,
         1,
-        0 - infinity,
-        0 - alpha,
+        alpha,
+        infinity,
         history,
         budget,
         nodes,
+        alpha == 0 - infinity,
       ))
-      let score = 0 - score
       case score > alpha {
         True ->
-          search_root(rest, depth, history, budget, score, child.move, nodes)
-        False -> search_root(rest, depth, history, budget, alpha, best, nodes)
+          search_root(
+            position,
+            position_score,
+            rest,
+            depth,
+            history,
+            budget,
+            score,
+            child.move,
+            nodes,
+          )
+        False ->
+          search_root(
+            position,
+            position_score,
+            rest,
+            depth,
+            history,
+            budget,
+            alpha,
+            best,
+            nodes,
+          )
       }
     }
   }
@@ -146,6 +226,7 @@ fn search_root(
 
 fn negamax(
   position: Board,
+  position_score: Int,
   depth: Int,
   ply: Int,
   alpha: Int,
@@ -155,38 +236,130 @@ fn negamax(
   nodes: Int,
 ) -> Result(#(Int, Int), Nil) {
   use nodes <- result.try(visit(budget, nodes))
-  let children = move.legal_children(position)
-  let side = board.turn(position)
-  case children {
-    [] ->
-      case move.in_check(position, side) {
-        True -> Ok(#(ply - mate, nodes))
-        False -> Ok(#(0, nodes))
+  case depth {
+    0 -> {
+      case move.has_legal_move(position) {
+        False -> Ok(#(terminal_score(position, ply), nodes))
+        True -> {
+          // Repetition can only matter after reversible moves, when en passant
+          // has already expired.
+          let draw =
+            is_draw(
+              position,
+              fn() { board.position_key(position, None) },
+              history,
+            )
+          case draw {
+            True -> Ok(#(0, nodes))
+            False -> Ok(#(position_score, nodes))
+          }
+        }
       }
+    }
+    _ ->
+      search_interior(
+        position,
+        position_score,
+        depth,
+        ply,
+        alpha,
+        beta,
+        history,
+        budget,
+        nodes,
+      )
+  }
+}
+
+fn search_interior(
+  position: Board,
+  position_score: Int,
+  depth: Int,
+  ply: Int,
+  alpha: Int,
+  beta: Int,
+  history: List(PositionKey),
+  budget: Budget,
+  nodes: Int,
+) -> Result(#(Int, Int), Nil) {
+  let halfmove = board.halfmove(position)
+  // An irreversible move makes earlier positions irrelevant. Otherwise reuse
+  // bounds only when the search ends before a threefold draw can occur.
+  let score_key = case halfmove == 0 || halfmove + depth < 8 {
+    True ->
+      Some(ScoreKey(
+        board.position_key(position, board.en_passant(position)),
+        depth,
+        ply,
+        halfmove,
+      ))
+    False -> None
+  }
+  let cached = option.then(score_key, lookup_score(budget.cache, _))
+  case cached {
+    Some(CachedScore(score, Exact)) -> Ok(#(score, nodes))
+    Some(CachedScore(score, AtLeast)) if score >= beta -> Ok(#(score, nodes))
+    Some(CachedScore(score, AtMost)) if score <= alpha -> Ok(#(score, nodes))
     _ -> {
-      let key = move.position_key(position, children)
-      case is_draw(position, key, history), depth {
-        True, _ -> Ok(#(0, nodes))
-        False, 0 -> Ok(#(evaluate(position, side), nodes))
-        False, _ ->
-          search_children(
-            order_moves(position, children, None),
-            depth,
-            ply,
-            alpha,
-            beta,
-            0 - infinity,
-            [key, ..history],
-            budget,
-            nodes,
-          )
+      let next = case move.legal_moves(position) {
+        [] -> Ok(#(terminal_score(position, ply), nodes))
+        children -> {
+          let key = move.prepared_position_key(position, children)
+          case is_draw(position, fn() { key }, history) {
+            True -> Ok(#(0, nodes))
+            False ->
+              search_children(
+                position,
+                position_score,
+                key,
+                order_moves(
+                  position,
+                  children,
+                  move.move_of,
+                  lookup_hint(budget.cache, key),
+                  lookup_killer(budget.cache, ply),
+                ),
+                depth,
+                ply,
+                alpha,
+                beta,
+                0 - infinity,
+                [key, ..history],
+                budget,
+                nodes,
+              )
+          }
+        }
       }
+      use #(score, nodes) <- result.try(next)
+      case score_key {
+        Some(key) -> {
+          let bound = case score {
+            score if score >= beta -> AtLeast
+            score if score <= alpha -> AtMost
+            _ -> Exact
+          }
+          remember_score(budget.cache, key, CachedScore(score, bound))
+        }
+        None -> Nil
+      }
+      Ok(#(score, nodes))
     }
   }
 }
 
+fn terminal_score(position: Board, ply: Int) -> Int {
+  case move.in_check(position, board.turn(position)) {
+    True -> ply - mate
+    False -> 0
+  }
+}
+
 fn search_children(
-  children: List(Child),
+  position: Board,
+  position_score: Int,
+  key: PositionKey,
+  children: List(LegalMove),
   depth: Int,
   ply: Int,
   alpha: Int,
@@ -199,21 +372,37 @@ fn search_children(
   case children {
     [] -> Ok(#(best, nodes))
     [child, ..rest] -> {
-      use #(score, nodes) <- result.try(negamax(
-        child.position,
+      use #(score, nodes) <- result.try(score_child(
+        move.apply_legal(position, child),
+        evaluation.after_move(
+          position,
+          position_score,
+          move.move_of(child),
+          move.kind_of(child),
+        ),
         depth - 1,
         ply + 1,
-        0 - beta,
-        0 - alpha,
+        alpha,
+        beta,
         history,
         budget,
         nodes,
+        best == 0 - infinity,
       ))
-      let score = 0 - score
+      case score > best {
+        True -> remember_hint(budget.cache, key, move.move_of(child))
+        False -> Nil
+      }
       case score >= beta {
-        True -> Ok(#(score, nodes))
+        True -> {
+          record_quiet_cutoff(position, child, ply, budget.cache)
+          Ok(#(score, nodes))
+        }
         False ->
           search_children(
+            position,
+            position_score,
+            key,
             rest,
             depth,
             ply,
@@ -226,6 +415,74 @@ fn search_children(
           )
       }
     }
+  }
+}
+
+// Quiet cutoffs at a given ply can also cut off sibling positions.
+fn record_quiet_cutoff(
+  position: Board,
+  child: LegalMove,
+  ply: Int,
+  cache: SearchCache,
+) -> Nil {
+  let candidate = move.move_of(child)
+  let enemy = typedefs.opposite(board.turn(position))
+  let captured_at =
+    board.capture_square(position, candidate, move.kind_of(child))
+  case
+    candidate.promotion == None
+    && !bitboard.contains(board.get_side_bitboard(position, enemy), captured_at)
+  {
+    True -> remember_killer(cache, ply, candidate)
+    False -> Nil
+  }
+}
+
+// After the first move, a narrow window can quickly rule out challengers.
+// If the probe improves alpha without reaching beta, get its full score.
+fn score_child(
+  position: Board,
+  position_score: Int,
+  depth: Int,
+  ply: Int,
+  alpha: Int,
+  beta: Int,
+  history: List(PositionKey),
+  budget: Budget,
+  nodes: Int,
+  first: Bool,
+) -> Result(#(Int, Int), Nil) {
+  let probe_beta = case first || depth == 0 {
+    True -> beta
+    False -> alpha + 1
+  }
+  use #(opponent_score, nodes) <- result.try(negamax(
+    position,
+    position_score,
+    depth,
+    ply,
+    0 - probe_beta,
+    0 - alpha,
+    history,
+    budget,
+    nodes,
+  ))
+  let score = 0 - opponent_score
+  case probe_beta < beta && score > alpha && score < beta {
+    False -> Ok(#(score, nodes))
+    True ->
+      negamax(
+        position,
+        position_score,
+        depth,
+        ply,
+        0 - beta,
+        0 - alpha,
+        history,
+        budget,
+        nodes,
+      )
+      |> result.map(fn(result) { #(0 - result.0, result.1) })
   }
 }
 
@@ -246,33 +503,31 @@ fn visit(budget: Budget, nodes: Int) -> Result(Int, Nil) {
 
 fn is_draw(
   position: Board,
-  key: PositionKey,
+  get_key: fn() -> PositionKey,
   history: List(PositionKey),
 ) -> Bool {
   let halfmove = board.halfmove(position)
   halfmove >= 100
   || {
     halfmove >= 8
-    && list.count(list.take(history, halfmove), fn(prior) { prior == key }) >= 2
+    && {
+      let key = get_key()
+      list.count(list.take(history, halfmove), fn(prior) { prior == key }) >= 2
+    }
   }
   || insufficient_material(position)
 }
 
 fn insufficient_material(position: Board) -> Bool {
-  let combined = fn(kind) {
-    bitboard.union(
-      board.pieces(position, typedefs.White, kind),
-      board.pieces(position, typedefs.Black, kind),
-    )
-  }
-  let major =
-    bitboard.union(
-      combined(typedefs.Pawn),
-      bitboard.union(combined(typedefs.Rook), combined(typedefs.Queen)),
-    )
-  case major == bitboard.empty() {
-    False -> False
-    True -> {
+  case board.has_pawn_or_major_piece(position) {
+    True -> False
+    False -> {
+      let combined = fn(kind) {
+        bitboard.union(
+          board.pieces(position, typedefs.White, kind),
+          board.pieces(position, typedefs.Black, kind),
+        )
+      }
       let bishops = bitboard.squares(combined(typedefs.Bishop))
       let knights = bitboard.squares(combined(typedefs.Knight))
       case bishops, knights {
@@ -291,74 +546,37 @@ fn insufficient_material(position: Board) -> Bool {
 
 fn order_moves(
   position: Board,
-  children: List(Child),
+  children: List(a),
+  get_move: fn(a) -> Move,
   preferred: Option(Move),
-) -> List(Child) {
+  killer: Option(Move),
+) -> List(a) {
   let enemy = typedefs.opposite(board.turn(position))
   children
   |> list.map(fn(child) {
-    let order = case Some(child.move) == preferred {
+    let candidate = get_move(child)
+    let order = case Some(candidate) == preferred {
       True -> 100_000
       False -> {
-        let capture = case board.piece_kind_at(position, enemy, child.move.to) {
-          Ok(victim) -> piece_value(victim)
+        let capture = case board.piece_kind_at(position, enemy, candidate.to) {
+          Ok(victim) -> evaluation.piece_value(victim)
           Error(_) -> 0
         }
-        let promotion = case child.move.promotion {
-          Some(promotion) -> piece_value(typedefs.promoted_kind(promotion))
+        let promotion = case candidate.promotion {
+          Some(promotion) ->
+            evaluation.piece_value(typedefs.promoted_kind(promotion))
           None -> 0
         }
-        capture + promotion
+        case capture + promotion, Some(candidate) == killer {
+          0, True -> 75
+          priority, _ -> priority
+        }
       }
     }
     #(order, child)
   })
   |> list.sort(fn(a, b) { int.compare(b.0, a.0) })
   |> list.map(fn(entry) { entry.1 })
-}
-
-fn evaluate(position: Board, side: Side) -> Int {
-  evaluate_side(position, side)
-  - evaluate_side(position, typedefs.opposite(side))
-}
-
-fn evaluate_side(position: Board, side: Side) -> Int {
-  list.fold(board.kinds, 0, fn(score, kind) {
-    board.pieces(position, side, kind)
-    |> bitboard.squares
-    |> list.fold(score, fn(score, square) {
-      score + piece_value(kind) + placement_bonus(kind, square, side)
-    })
-  })
-}
-
-fn placement_bonus(kind: PieceKind, square: square.Square, side: Side) -> Int {
-  let file = square.file(square)
-  let rank = case side {
-    typedefs.White -> square.rank(square)
-    typedefs.Black -> 7 - square.rank(square)
-  }
-  let file_centre = int.min(file, 7 - file)
-  let centre = file_centre + int.min(rank, 7 - rank)
-  case kind {
-    typedefs.Pawn -> 8 * rank + 6 * file_centre
-    typedefs.Knight -> 10 * centre
-    typedefs.Bishop -> 5 * centre
-    typedefs.Rook -> 4 * rank
-    typedefs.Queen -> 2 * centre
-    typedefs.King -> 0 - 4 * centre
-  }
-}
-
-fn piece_value(kind: PieceKind) -> Int {
-  case kind {
-    typedefs.Pawn -> 100
-    typedefs.Knight -> 320
-    typedefs.Bishop -> 330
-    typedefs.Rook -> 500
-    typedefs.Queen -> 900
-    typedefs.King -> 0
-  }
 }
 
 pub fn score_uci(score: Int) -> String {

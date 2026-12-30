@@ -4,14 +4,26 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import glearray
 import square.{type Square}
 import typedefs.{type Move, type Piece, type PieceKind, type Side}
 
-/// Piece masks are the source of truth; occupancy is derived from them.
+type Masks {
+  Masks(
+    pawn: Bitboard,
+    knight: Bitboard,
+    bishop: Bitboard,
+    rook: Bitboard,
+    queen: Bitboard,
+    king: Bitboard,
+    occupied: Bitboard,
+  )
+}
+
+/// Occupancy is maintained with the piece masks on each transition.
 pub opaque type Board {
   Board(
-    bitboards: glearray.Array(Bitboard),
+    white: Masks,
+    black: Masks,
     turn: Side,
     rights: CastlingRights,
     en_passant: Option(Square),
@@ -45,22 +57,33 @@ pub type Castle {
 }
 
 pub fn init() -> Board {
-  let bitboards =
-    [
-      0x000000000000FF00, 0x0000000000000042, 0x0000000000000024,
-      0x0000000000000081, 0x0000000000000008, 0x0000000000000010,
-      0x00FF000000000000, 0x4200000000000000, 0x2400000000000000,
-      0x8100000000000000, 0x0800000000000000, 0x1000000000000000,
-    ]
-    |> list.map(bitboard.from_int)
-    |> glearray.from_list
   Board(
-    bitboards,
+    initial_masks(0),
+    initial_masks(56),
     typedefs.White,
     CastlingRights(True, True, True, True),
     None,
     0,
     1,
+  )
+}
+
+fn initial_masks(back_rank_shift: Int) -> Masks {
+  let back_rank = fn(bits) {
+    bitboard.shift_left(bitboard.from_int(bits), back_rank_shift)
+  }
+  let pawns = case back_rank_shift {
+    0 -> bitboard.from_int(0x000000000000FF00)
+    _ -> bitboard.from_int(0x00FF000000000000)
+  }
+  Masks(
+    pawns,
+    back_rank(0x42),
+    back_rank(0x24),
+    back_rank(0x81),
+    back_rank(0x08),
+    back_rank(0x10),
+    bitboard.union(pawns, back_rank(0xFF)),
   )
 }
 
@@ -110,25 +133,40 @@ pub fn from_placement(
   halfmove: Int,
   fullmove: Int,
 ) -> Result(Board, Nil) {
-  let empty = glearray.from_list(list.repeat(bitboard.empty(), 12))
-  let #(bitboards, occupied) =
-    list.fold(placement, #(empty, bitboard.empty()), fn(acc, entry) {
-      let #(array, occupied) = acc
-      let #(square, typedefs.Piece(side, kind)) = entry
-      let placed = bitboard.singleton(square)
-      #(
-        update_mask(array, side, kind, fn(bits) { bitboard.union(bits, placed) }),
-        bitboard.union(occupied, placed),
-      )
-    })
-  let board = Board(bitboards, turn, rights, en_passant, halfmove, fullmove)
+  let zero = bitboard.empty()
+  let empty = Masks(zero, zero, zero, zero, zero, zero, zero)
+  let initial =
+    Board(empty, empty, turn, rights, en_passant, halfmove, fullmove)
+  use board <- result.try(
+    list.try_fold(placement, initial, fn(board, placement) {
+      let #(square, typedefs.Piece(side, kind)) = placement
+      case bitboard.contains(occupancy(board), square) {
+        True -> Error(Nil)
+        False -> {
+          let masks = side_masks(board, side)
+          let placed = bitboard.singleton(square)
+          let updated =
+            set_mask(
+              masks,
+              kind,
+              bitboard.union(piece_mask(masks, kind), placed),
+            )
+          let updated =
+            Masks(..updated, occupied: bitboard.union(masks.occupied, placed))
+          case side {
+            typedefs.White -> Ok(Board(..board, white: updated))
+            typedefs.Black -> Ok(Board(..board, black: updated))
+          }
+        }
+      }
+    }),
+  )
   case
     halfmove >= 0
     && fullmove >= 1
-    && list.length(bitboard.squares(occupied)) == list.length(placement)
     && one_king(board, typedefs.White)
     && one_king(board, typedefs.Black)
-    && valid_en_passant(board, occupied)
+    && valid_en_passant(board, occupancy(board))
   {
     True -> Ok(board)
     False -> Error(Nil)
@@ -163,25 +201,50 @@ fn one_king(board: Board, side: Side) -> Bool {
   }
 }
 
-fn index(side: Side, kind: PieceKind) -> Int {
-  let offset = case side {
-    typedefs.White -> 0
-    typedefs.Black -> 6
+fn side_masks(board: Board, side: Side) -> Masks {
+  case side {
+    typedefs.White -> board.white
+    typedefs.Black -> board.black
   }
-  offset
-  + case kind {
-    typedefs.Pawn -> 0
-    typedefs.Knight -> 1
-    typedefs.Bishop -> 2
-    typedefs.Rook -> 3
-    typedefs.Queen -> 4
-    typedefs.King -> 5
+}
+
+fn piece_mask(masks: Masks, kind: PieceKind) -> Bitboard {
+  case kind {
+    typedefs.Pawn -> masks.pawn
+    typedefs.Knight -> masks.knight
+    typedefs.Bishop -> masks.bishop
+    typedefs.Rook -> masks.rook
+    typedefs.Queen -> masks.queen
+    typedefs.King -> masks.king
   }
 }
 
 pub fn pieces(board: Board, side: Side, kind: PieceKind) -> Bitboard {
-  glearray.get(board.bitboards, index(side, kind))
-  |> result.unwrap(bitboard.empty())
+  piece_mask(side_masks(board, side), kind)
+}
+
+pub fn attack_piece_masks(
+  board: Board,
+  side: Side,
+) -> #(Bitboard, Bitboard, Bitboard, Bitboard, Bitboard) {
+  let masks = side_masks(board, side)
+  #(
+    masks.pawn,
+    masks.knight,
+    masks.king,
+    bitboard.union(masks.bishop, masks.queen),
+    bitboard.union(masks.rook, masks.queen),
+  )
+}
+
+pub fn has_pawn_or_major_piece(board: Board) -> Bool {
+  let empty = bitboard.empty()
+  board.white.pawn != empty
+  || board.black.pawn != empty
+  || board.white.rook != empty
+  || board.black.rook != empty
+  || board.white.queen != empty
+  || board.black.queen != empty
 }
 
 pub const kinds = [
@@ -193,29 +256,23 @@ pub const kinds = [
   typedefs.King,
 ]
 
-fn update_mask(
-  bitboards: glearray.Array(Bitboard),
-  side: Side,
-  kind: PieceKind,
-  update: fn(Bitboard) -> Bitboard,
-) -> glearray.Array(Bitboard) {
-  let i = index(side, kind)
-  let assert Ok(bits) = glearray.get(bitboards, i)
-  let assert Ok(updated) = glearray.copy_set(bitboards, i, update(bits))
-  updated
+fn set_mask(masks: Masks, kind: PieceKind, bits: Bitboard) -> Masks {
+  case kind {
+    typedefs.Pawn -> Masks(..masks, pawn: bits)
+    typedefs.Knight -> Masks(..masks, knight: bits)
+    typedefs.Bishop -> Masks(..masks, bishop: bits)
+    typedefs.Rook -> Masks(..masks, rook: bits)
+    typedefs.Queen -> Masks(..masks, queen: bits)
+    typedefs.King -> Masks(..masks, king: bits)
+  }
 }
 
 pub fn get_side_bitboard(board: Board, side: Side) -> Bitboard {
-  list.fold(kinds, bitboard.empty(), fn(acc, kind) {
-    bitboard.union(acc, pieces(board, side, kind))
-  })
+  side_masks(board, side).occupied
 }
 
 pub fn occupancy(board: Board) -> Bitboard {
-  bitboard.union(
-    get_side_bitboard(board, typedefs.White),
-    get_side_bitboard(board, typedefs.Black),
-  )
+  bitboard.union(board.white.occupied, board.black.occupied)
 }
 
 pub fn piece_at(board: Board, square: Square) -> Result(Piece, Nil) {
@@ -229,15 +286,52 @@ pub fn piece_kind_at(
   side: Side,
   square: Square,
 ) -> Result(PieceKind, Nil) {
-  list.find(kinds, fn(kind) {
-    bitboard.contains(pieces(board, side, kind), square)
-  })
+  find_piece(side_masks(board, side), bitboard.singleton(square))
+}
+
+fn find_piece(masks: Masks, at: Bitboard) -> Result(PieceKind, Nil) {
+  case bitboard.overlaps(masks.occupied, at) {
+    False -> Error(Nil)
+    True ->
+      list.find(kinds, fn(kind) {
+        bitboard.overlaps(piece_mask(masks, kind), at)
+      })
+  }
 }
 
 pub fn pawn_step(side: Side) -> Int {
   case side {
     typedefs.White -> 1
     typedefs.Black -> -1
+  }
+}
+
+fn is_en_passant(board: Board, move: Move, kind: PieceKind) -> Bool {
+  kind == typedefs.Pawn
+  && board.en_passant == Some(move.to)
+  && square.file(move.from) != square.file(move.to)
+}
+
+pub fn capture_square(board: Board, move: Move, kind: PieceKind) -> Square {
+  case is_en_passant(board, move, kind) {
+    True -> {
+      let assert Ok(square) =
+        square.offset(move.to, 0, 0 - pawn_step(board.turn))
+      square
+    }
+    False -> move.to
+  }
+}
+
+pub fn castling_wing(move: Move, kind: PieceKind) -> Option(Wing) {
+  case kind {
+    typedefs.King ->
+      case square.to_int(move.to) - square.to_int(move.from) {
+        2 -> Some(KingSide)
+        -2 -> Some(QueenSide)
+        _ -> None
+      }
+    _ -> None
   }
 }
 
@@ -249,40 +343,50 @@ pub fn play_unchecked(board: Board, move: Move, kind: PieceKind) -> Board {
   let step = pawn_step(side)
   let destination = bitboard.singleton(move.to)
   let source = bitboard.singleton(move.from)
-  let capture = case
-    kind == typedefs.Pawn
-    && board.en_passant == Some(move.to)
-    && square.file(move.from) != square.file(move.to)
-  {
-    True -> {
-      let assert Ok(square) = square.offset(move.to, 0, 0 - step)
-      square
-    }
-    False -> move.to
+  let capture = capture_square(board, move, kind)
+  let capture_mask = case capture == move.to {
+    True -> destination
+    False -> bitboard.singleton(capture)
   }
-  let captured = piece_kind_at(board, enemy, capture)
-  let bitboards = case captured {
-    Ok(victim) ->
-      update_mask(board.bitboards, enemy, victim, fn(bits) {
-        bitboard.difference(bits, bitboard.singleton(capture))
-      })
-    Error(_) -> board.bitboards
-  }
-  let bitboards = case move.promotion {
-    Some(promotion) -> {
-      let bitboards =
-        update_mask(bitboards, side, kind, bitboard.difference(_, source))
-      update_mask(
-        bitboards,
-        side,
-        typedefs.promoted_kind(promotion),
-        bitboard.union(_, destination),
+  let theirs = side_masks(board, enemy)
+  let captured = find_piece(theirs, capture_mask)
+  let theirs = case captured {
+    Ok(victim) -> {
+      let updated =
+        set_mask(
+          theirs,
+          victim,
+          bitboard.difference(piece_mask(theirs, victim), capture_mask),
+        )
+      Masks(
+        ..updated,
+        occupied: bitboard.difference(theirs.occupied, capture_mask),
       )
     }
-    None ->
-      update_mask(bitboards, side, kind, fn(bits) {
-        bitboard.union(bitboard.difference(bits, source), destination)
-      })
+    Error(_) -> theirs
+  }
+  let ours = side_masks(board, side)
+  let ours = case move.promotion {
+    Some(promotion) -> {
+      let promoted = typedefs.promoted_kind(promotion)
+      let updated =
+        set_mask(
+          ours,
+          kind,
+          bitboard.difference(piece_mask(ours, kind), source),
+        )
+      let updated =
+        set_mask(
+          updated,
+          promoted,
+          bitboard.union(piece_mask(updated, promoted), destination),
+        )
+      Masks(
+        ..updated,
+        occupied: relocate_mask(ours.occupied, source, destination),
+      )
+    }
+    None -> relocate_piece(ours, kind, source, destination)
   }
   let rights = case kind {
     typedefs.King -> clear_king_rights(board.rights, side)
@@ -293,15 +397,12 @@ pub fn play_unchecked(board: Board, move: Move, kind: PieceKind) -> Board {
     Ok(typedefs.Rook) -> clear_rook_right(rights, enemy, capture)
     _ -> rights
   }
-  let bitboards = case kind, square.file(move.to) - square.file(move.from) {
-    typedefs.King, 2 -> move_castle_rook(bitboards, side, KingSide)
-    typedefs.King, -2 -> move_castle_rook(bitboards, side, QueenSide)
-    _, _ -> bitboards
+  let delta = square.to_int(move.to) - square.to_int(move.from)
+  let ours = case castling_wing(move, kind) {
+    Some(wing) -> move_castle_rook(ours, side, wing)
+    None -> ours
   }
-  let en_passant = case
-    kind == typedefs.Pawn
-    && square.rank(move.to) - square.rank(move.from) == 2 * step
-  {
+  let en_passant = case kind == typedefs.Pawn && delta == 16 * step {
     True -> option.from_result(square.offset(move.from, 0, step))
     False -> None
   }
@@ -313,7 +414,34 @@ pub fn play_unchecked(board: Board, move: Move, kind: PieceKind) -> Board {
     typedefs.White -> board.fullmove
     typedefs.Black -> board.fullmove + 1
   }
-  Board(bitboards, enemy, rights, en_passant, halfmove, fullmove)
+  let #(white, black) = case side {
+    typedefs.White -> #(ours, theirs)
+    typedefs.Black -> #(theirs, ours)
+  }
+  Board(white, black, enemy, rights, en_passant, halfmove, fullmove)
+}
+
+fn relocate_mask(
+  bits: Bitboard,
+  source: Bitboard,
+  destination: Bitboard,
+) -> Bitboard {
+  bitboard.union(bitboard.difference(bits, source), destination)
+}
+
+fn relocate_piece(
+  masks: Masks,
+  kind: PieceKind,
+  source: Bitboard,
+  destination: Bitboard,
+) -> Masks {
+  let updated =
+    set_mask(
+      masks,
+      kind,
+      relocate_mask(piece_mask(masks, kind), source, destination),
+    )
+  Masks(..updated, occupied: relocate_mask(masks.occupied, source, destination))
 }
 
 fn clear_king_rights(rights: CastlingRights, side: Side) -> CastlingRights {
@@ -339,22 +467,18 @@ fn clear_rook_right(
   }
 }
 
-fn move_castle_rook(
-  bitboards: glearray.Array(Bitboard),
-  side: Side,
-  wing: Wing,
-) -> glearray.Array(Bitboard) {
+fn move_castle_rook(masks: Masks, side: Side, wing: Wing) -> Masks {
   let castle = castle(side, wing)
-  update_mask(bitboards, side, typedefs.Rook, fn(bits) {
-    bitboard.union(
-      bitboard.difference(bits, bitboard.singleton(castle.rook)),
-      bitboard.singleton(castle.across),
-    )
-  })
+  relocate_piece(
+    masks,
+    typedefs.Rook,
+    bitboard.singleton(castle.rook),
+    bitboard.singleton(castle.across),
+  )
 }
 
-pub type PositionKey {
-  PositionKey(List(Bitboard), Side, CastlingRights, Option(Square))
+pub opaque type PositionKey {
+  PositionKey(Masks, Masks, Side, CastlingRights, Option(Square))
 }
 
 pub fn position_key(
@@ -362,7 +486,8 @@ pub fn position_key(
   legal_en_passant: Option(Square),
 ) -> PositionKey {
   PositionKey(
-    glearray.to_list(board.bitboards),
+    board.white,
+    board.black,
     board.turn,
     board.rights,
     legal_en_passant,

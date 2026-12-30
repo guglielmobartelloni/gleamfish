@@ -1,105 +1,61 @@
 import gleam/int
 import square.{type Square}
 
-/// A 64-bit unsigned set of squares.
-pub opaque type Bitboard {
-  Bitboard(Int)
-}
-
-const mask = 0xFFFFFFFFFFFFFFFF
+/// A 64-bit unsigned set of squares backed by a BEAM integer.
+pub type Bitboard
 
 /// Retains the low 64 bits, including for negative integers.
-pub fn from_int(bits: Int) -> Bitboard {
-  Bitboard(int.bitwise_and(bits, mask))
-}
+@external(erlang, "gleamfish_bits_ffi", "low_bits")
+pub fn from_int(bits: Int) -> Bitboard
 
-pub fn to_int(board: Bitboard) -> Int {
-  let Bitboard(bits) = board
-  bits
-}
+@external(erlang, "gleamfish_bits_ffi", "identity")
+pub fn to_int(board: Bitboard) -> Int
 
-pub fn empty() -> Bitboard {
-  Bitboard(0)
-}
+@external(erlang, "gleamfish_bits_ffi", "empty")
+pub fn empty() -> Bitboard
 
-fn square_mask(square: Square) -> Int {
-  int.bitwise_shift_left(1, square.to_int(square))
-}
+@external(erlang, "gleamfish_bits_ffi", "square_mask")
+pub fn singleton(square: Square) -> Bitboard
 
-pub fn singleton(square: Square) -> Bitboard {
-  Bitboard(square_mask(square))
-}
+@external(erlang, "gleamfish_bits_ffi", "contains")
+pub fn contains(board: Bitboard, square: Square) -> Bool
 
-pub fn contains(board: Bitboard, square: Square) -> Bool {
-  int.bitwise_and(to_int(board), square_mask(square)) != 0
-}
+@external(erlang, "erlang", "bor")
+pub fn union(a: Bitboard, b: Bitboard) -> Bitboard
 
-pub fn union(a: Bitboard, b: Bitboard) -> Bitboard {
-  Bitboard(int.bitwise_or(to_int(a), to_int(b)))
-}
+@external(erlang, "erlang", "band")
+pub fn intersection(a: Bitboard, b: Bitboard) -> Bitboard
 
-pub fn intersection(a: Bitboard, b: Bitboard) -> Bitboard {
-  Bitboard(int.bitwise_and(to_int(a), to_int(b)))
-}
+@external(erlang, "gleamfish_bits_ffi", "overlaps")
+pub fn overlaps(a: Bitboard, b: Bitboard) -> Bool
+
+@external(erlang, "gleamfish_bits_ffi", "count")
+pub fn count(board: Bitboard) -> Int
 
 pub fn complement(board: Bitboard) -> Bitboard {
   from_int(int.bitwise_not(to_int(board)))
 }
 
-pub fn difference(a: Bitboard, b: Bitboard) -> Bitboard {
-  intersection(a, complement(b))
-}
+@external(erlang, "gleamfish_bits_ffi", "difference")
+pub fn difference(a: Bitboard, b: Bitboard) -> Bitboard
 
 /// Distances outside 0..63 return an empty board.
-pub fn shift_left(board: Bitboard, distance: Int) -> Bitboard {
-  case distance >= 0 && distance < 64 {
-    True -> from_int(int.bitwise_shift_left(to_int(board), distance))
-    False -> empty()
-  }
-}
+@external(erlang, "gleamfish_bits_ffi", "shift_left")
+pub fn shift_left(board: Bitboard, distance: Int) -> Bitboard
 
 /// Distances outside 0..63 return an empty board.
-pub fn shift_right(board: Bitboard, distance: Int) -> Bitboard {
-  case distance >= 0 && distance < 64 {
-    True -> Bitboard(int.bitwise_shift_right(to_int(board), distance))
-    False -> empty()
-  }
-}
+@external(erlang, "gleamfish_bits_ffi", "shift_right")
+pub fn shift_right(board: Bitboard, distance: Int) -> Bitboard
 
-pub fn squares(board: Bitboard) -> List(Square) {
-  collect_squares(to_int(board))
-}
+@external(erlang, "gleamfish_bits_ffi", "squares")
+pub fn squares(board: Bitboard) -> List(Square)
 
-fn collect_squares(bits: Int) -> List(Square) {
-  case bits {
-    0 -> []
-    _ -> {
-      let remaining = int.bitwise_and(bits, bits - 1)
-      let lowest = bits - remaining
-      let position = bit_index(lowest, 0, 32)
-      let assert Ok(square) = square.from_int(position)
-      [square, ..collect_squares(remaining)]
-    }
-  }
-}
+@external(erlang, "gleamfish_bits_ffi", "first")
+pub fn first(board: Bitboard) -> Result(Square, Nil)
 
-fn bit_index(bits: Int, index: Int, step: Int) -> Int {
-  case step {
-    0 -> index
-    _ -> {
-      let upper = int.bitwise_shift_right(bits, step)
-      case upper {
-        0 -> bit_index(bits, index, step / 2)
-        _ -> bit_index(upper, index + step, step / 2)
-      }
-    }
-  }
-}
+/// Folds the set squares in ascending order.
+@external(erlang, "gleamfish_bits_ffi", "fold_squares")
+pub fn fold_squares(board: Bitboard, acc: a, fold: fn(a, Square) -> a) -> a
 
-pub fn first(board: Bitboard) -> Result(Square, Nil) {
-  let bits = to_int(board)
-  case bits {
-    0 -> Error(Nil)
-    _ -> square.from_int(bit_index(int.bitwise_and(bits, 0 - bits), 0, 32))
-  }
-}
+@external(erlang, "gleamfish_bits_ffi", "any_square")
+pub fn any_square(board: Bitboard, check: fn(Square) -> Bool) -> Bool
